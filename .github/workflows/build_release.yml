@@ -5,6 +5,9 @@ on:
   schedule:
       - cron: '0 19 * * *'  # 北京时间 3: 00
 
+permissions:
+  contents: write
+
 jobs:
   build_release:
     runs-on: ubuntu-latest
@@ -28,6 +31,11 @@ jobs:
       - name: 安装项目依赖
         run: pnpm install
 
+      - name: 下载最新 Release 资源
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release download --clobber --pattern "*.json5" --dir dist | true
+
       - name: 构建项目
         run: pnpm run build
 
@@ -37,28 +45,55 @@ jobs:
           version=$(node -e "import('@gkd-kit/tools').then((m) => m.stdoutGkdVersion());")
           echo "version=${version}" >> "$GITHUB_OUTPUT"
 
-      - name: 提交构建产物
-        id: commit
+      - name: 检查构建版本
+        id: check_version
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          git config --local user.email github-actions[bot]@users.noreply.github.com
-          git config --local user.name github-actions[bot]
-          git status
-          git add .
-          git commit -a -m "chore: v${{steps.version.outputs.version}}"
-        continue-on-error: true
+          LATEST_TAG=$(gh release list --limit 1 --json tagName --jq '.[0].tagName')
+          LATEST_VERSION=$(echo "$LATEST_TAG" | sed 's/v//')
+          if [ "${{ steps.version.outputs.version }}" -gt "$LATEST_VERSION" ]; then
+            echo "result=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "result=false" >> "$GITHUB_OUTPUT"
+          fi
 
-      - name: 推送代码到远程仓库
-        if: ${{ steps.commit.outcome == 'success' }}
-        uses: ad-m/github-push-action@master
+      - name: 发布订阅规则到 release 分支
+        if: ${{ success() && steps.check_version.outputs.result == 'true' }}
+        uses: peaceiris/actions-gh-pages@v4
         with:
+          user_name: 'github-actions[bot]'
+          user_email: 'github-actions[bot]@users.noreply.github.com'
           github_token: ${{ secrets.GITHUB_TOKEN }}
-          branch: ${{ github.ref }}
-          tags: true
+          commit_message: "Release v${{ steps.version.outputs.version }}"
+          publish_dir: 'dist'
+          publish_branch: release
+          force_orphan: true
 
-      - name: 创建 GitHub 发行版
-        if: ${{ steps.commit.outcome == 'success' }}
+      - name: 创建 GitHub Releases
+        if: ${{ success() && steps.check_version.outputs.result == 'true' }}
         uses: softprops/action-gh-release@v3
         with:
           tag_name: v${{ steps.version.outputs.version }}
           name: v${{ steps.version.outputs.version }}
-          body_path: ./dist/CHANGELOG.md
+          body_path: dist/CHANGELOG.md
+          files: dist/*.json5
+
+      - name: 删除旧 Releases
+        if: ${{ success() && steps.check_version.outputs.result == 'true' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # 获取最新 release tag
+          LATEST_TAG=$(gh release list --limit 1 --json tagName --jq '.[0].tagName')
+          echo "Latest release: $LATEST_TAG"
+
+          # 获取所有 release tag
+          gh release list --limit 100 --json tagName --jq '.[].tagName' |
+          while read tag; do
+            if [ "$tag" != "$LATEST_TAG" ]; then
+              echo "Deleting release: $tag"
+              # 删除 release
+              gh release delete "$tag" --yes
+            fi
+          done
